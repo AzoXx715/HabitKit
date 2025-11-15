@@ -1,0 +1,802 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  addDoc, 
+  setDoc, 
+  updateDoc, 
+  deleteDoc, 
+  onSnapshot, 
+  query, 
+  where, 
+  Timestamp, 
+  deleteField,
+  setLogLevel
+} from 'firebase/firestore';
+import { 
+  CheckSquare, 
+  Archive, 
+  Plus, 
+  X, 
+  ChevronLeft, 
+  ChevronRight, 
+  ArrowUpRight, 
+  ArchiveRestore,
+  Edit2,
+  Trash2,
+  Smile,
+  Coffee,
+  Book,
+  Dumbbell,
+  Bed,
+  Heart,
+  Droplet,
+  Briefcase
+} from 'lucide-react';
+
+// --- Configuration Firebase ---
+// Ces variables globales sont fournies par l'environnement d'exécution
+const firebaseConfig = typeof __firebase_config !== 'undefined' 
+  ? JSON.parse(__firebase_config) 
+  : { apiKey: "YOUR_FALLBACK_API_KEY", authDomain: "YOUR_FALLBACK_AUTH_DOMAIN", projectId: "YOUR_FALLBACK_PROJECT_ID" };
+
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'habitkit-app';
+
+// --- Initialisation Firebase ---
+let app;
+let db;
+let auth;
+try {
+  app = initializeApp(firebaseConfig);
+  db = getFirestore(app);
+  auth = getAuth(app);
+  setLogLevel('Debug');
+} catch (e) {
+  console.error("Erreur d'initialisation de Firebase:", e);
+}
+
+// --- Icônes et Couleurs ---
+const PREDEFINED_ICONS = [
+  { name: 'Smile', icon: Smile },
+  { name: 'Coffee', icon: Coffee },
+  { name: 'Book', icon: Book },
+  { name: 'Dumbbell', icon: Dumbbell },
+  { name: 'Bed', icon: Bed },
+  { name: 'Heart', icon: Heart },
+  { name: 'Droplet', icon: Droplet },
+  { name: 'Briefcase', icon: Briefcase },
+  { name: 'CheckSquare', icon: CheckSquare },
+];
+
+const PREDEFINED_COLORS = [
+  '#ef4444', // red-500
+  '#f97316', // orange-500
+  '#eab308', // yellow-500
+  '#22c55e', // green-500
+  '#3b82f6', // blue-500
+  '#6366f1', // indigo-500
+  '#a855f7', // purple-500
+  '#ec4899', // pink-500
+];
+
+// --- Fonctions Utilitaires (Dates) ---
+const getISODateString = (date) => {
+  return date.toISOString().split('T')[0];
+};
+
+const getDaysInMonth = (year, month) => {
+  return new Date(year, month + 1, 0).getDate();
+};
+
+const getFirstDayOfMonth = (year, month) => {
+  const day = new Date(year, month, 1).getDay();
+  return (day + 6) % 7; // 0 = Lundi, 6 = Dimanche
+};
+
+const frenchMonths = [
+  'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
+  'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'
+];
+const frenchDaysOfWeek = ['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim'];
+
+// --- Composant: HabitTileGrid (Graphique en tuiles) ---
+const HabitTileGrid = ({ habit }) => {
+  const numDays = 91; // 13 semaines * 7 jours
+  const today = new Date();
+  
+  const days = useMemo(() => {
+    const dayArray = [];
+    for (let i = numDays - 1; i >= 0; i--) {
+      const date = new Date(today);
+      date.setDate(today.getDate() - i);
+      const dateString = getISODateString(date);
+      const isCompleted = !!habit.completions[dateString];
+      dayArray.push({ dateString, isCompleted });
+    }
+    return dayArray;
+  }, [habit.completions, today.getDate()]);
+
+  return (
+    <div className="grid grid-cols-7 gap-1.5 p-2 bg-gray-900 rounded-md mt-4">
+      {days.map((day) => (
+        <div
+          key={day.dateString}
+          className="w-full aspect-square rounded-sm tooltip"
+          style={{ 
+            backgroundColor: day.isCompleted ? habit.color : '#374151' // gray-700
+          }}
+        >
+          <span className="tooltip-text">{day.dateString}</span>
+        </div>
+      ))}
+      <style>{`
+        .tooltip { position: relative; }
+        .tooltip .tooltip-text {
+          visibility: hidden;
+          width: 120px;
+          background-color: #1f2937;
+          color: #fff;
+          text-align: center;
+          border-radius: 6px;
+          padding: 5px 0;
+          position: absolute;
+          z-index: 1;
+          bottom: 125%;
+          left: 50%;
+          margin-left: -60px;
+          opacity: 0;
+          transition: opacity 0.3s;
+        }
+        .tooltip:hover .tooltip-text {
+          visibility: visible;
+          opacity: 1;
+        }
+      `}</style>
+    </div>
+  );
+};
+
+// --- Composant: CalendarView (Calendrier de gestion) ---
+const CalendarView = ({ habit, onToggleCompletion }) => {
+  const [currentDate, setCurrentDate] = useState(new Date());
+
+  const year = currentDate.getFullYear();
+  const month = currentDate.getMonth(); // 0-11
+
+  const daysInMonth = getDaysInMonth(year, month);
+  const firstDayOffset = getFirstDayOfMonth(year, month);
+
+  const calendarDays = useMemo(() => {
+    const padding = Array(firstDayOffset).fill(null);
+    const days = Array.from({ length: daysInMonth }, (_, i) => i + 1);
+    return [...padding, ...days];
+  }, [year, month, daysInMonth, firstDayOffset]);
+
+  const todayString = getISODateString(new Date());
+
+  const handleDayClick = (day) => {
+    if (!day) return;
+    const dateToToggle = new Date(year, month, day);
+    onToggleCompletion(habit.id, dateToToggle);
+  };
+
+  const prevMonth = () => {
+    setCurrentDate(new Date(year, month - 1, 1));
+  };
+
+  const nextMonth = () => {
+    setCurrentDate(new Date(year, month + 1, 1));
+  };
+
+  return (
+    <div className="w-full max-w-sm mx-auto mt-4 text-white">
+      <div className="flex items-center justify-between mb-4 px-2">
+        <button onClick={prevMonth} className="p-2 rounded-full hover:bg-gray-600">
+          <ChevronLeft size={20} />
+        </button>
+        <h3 className="text-lg font-semibold">
+          {frenchMonths[month]} {year}
+        </h3>
+        <button onClick={nextMonth} className="p-2 rounded-full hover:bg-gray-600">
+          <ChevronRight size={20} />
+        </button>
+      </div>
+      
+      <div className="grid grid-cols-7 gap-2 text-center text-xs font-medium text-gray-400 mb-2">
+        {frenchDaysOfWeek.map(day => (
+          <div key={day}>{day}</div>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-7 gap-2">
+        {calendarDays.map((day, index) => {
+          if (!day) {
+            return <div key={`pad-${index}`}></div>;
+          }
+          
+          const date = new Date(year, month, day);
+          const dateString = getISODateString(date);
+          const isCompleted = !!habit.completions[dateString];
+          const isToday = dateString === todayString;
+
+          return (
+            <button
+              key={dateString}
+              onClick={() => handleDayClick(day)}
+              className={`
+                w-full aspect-square flex items-center justify-center rounded-full text-sm
+                transition-all duration-150
+                ${isCompleted
+                  ? 'text-white font-bold'
+                  : 'hover:bg-gray-700'
+                }
+                ${isToday && !isCompleted ? 'border border-blue-500' : ''}
+              `}
+              style={{
+                backgroundColor: isCompleted ? habit.color : 'transparent'
+              }}
+            >
+              {day}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+
+// --- Composant: HabitModal (Ajout/Édition) ---
+const HabitModal = ({ isOpen, onClose, onSave, habitToEdit }) => {
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [icon, setIcon] = useState(PREDEFINED_ICONS[0].name);
+  const [color, setColor] = useState(PREDEFINED_COLORS[0]);
+
+  useEffect(() => {
+    if (habitToEdit) {
+      setName(habitToEdit.name);
+      setDescription(habitToEdit.description || '');
+      setIcon(habitToEdit.icon);
+      setColor(habitToEdit.color);
+    } else {
+      // Reset pour nouvelle habitude
+      setName('');
+      setDescription('');
+      setIcon(PREDEFINED_ICONS[0].name);
+      setColor(PREDEFINED_COLORS[0]);
+    }
+  }, [habitToEdit, isOpen]);
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (!name) return;
+    onSave({ name, description, icon, color });
+    onClose();
+  };
+
+  if (!isOpen) return null;
+
+  const SelectedIcon = PREDEFINED_ICONS.find(i => i.name === icon)?.icon || Smile;
+
+  return (
+    <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+      <div className="bg-gray-800 w-full max-w-md rounded-2xl shadow-lg p-6 text-white">
+        <div className="flex justify-between items-center mb-6">
+          <h2 className="text-2xl font-bold">{habitToEdit ? "Modifier l'habitude" : 'Nouvelle habitude'}</h2>
+          <button onClick={onClose} className="p-1 rounded-full text-gray-400 hover:bg-gray-700">
+            <X size={20} />
+          </button>
+        </div>
+        
+        <form onSubmit={handleSubmit}>
+          <div className="flex items-center gap-4 mb-6">
+            <div 
+              className="w-16 h-16 rounded-full flex items-center justify-center text-white"
+              style={{ backgroundColor: color }}
+            >
+              <SelectedIcon size={32} />
+            </div>
+            <div className="flex-1">
+              <label htmlFor="name" className="text-sm font-medium text-gray-400">Nom</label>
+              <input
+                id="name"
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Ex: Lire 10 pages"
+                className="w-full bg-gray-700 border border-gray-600 rounded-lg p-3 mt-1 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                required
+              />
+            </div>
+          </div>
+          
+          <div className="mb-6">
+            <label htmlFor="description" className="text-sm font-medium text-gray-400">Description (optionnel)</label>
+            <textarea
+              id="description"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Pourquoi cette habitude est-elle importante ?"
+              className="w-full bg-gray-700 border border-gray-600 rounded-lg p-3 mt-1 text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              rows="2"
+            />
+          </div>
+
+          <div className="mb-6">
+            <label className="text-sm font-medium text-gray-400 block mb-2">Couleur</label>
+            <div className="flex flex-wrap gap-3">
+              {PREDEFINED_COLORS.map(c => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setColor(c)}
+                  className={`w-8 h-8 rounded-full transition-all duration-150 ${color === c ? 'ring-2 ring-offset-2 ring-offset-gray-800 ring-white' : ''}`}
+                  style={{ backgroundColor: c }}
+                />
+              ))}
+            </div>
+          </div>
+
+          <div className="mb-8">
+            <label className="text-sm font-medium text-gray-400 block mb-2">Icône</label>
+            <div className="flex flex-wrap gap-3 p-3 bg-gray-700 rounded-lg">
+              {PREDEFINED_ICONS.map(i => {
+                const IconComponent = i.icon;
+                return (
+                  <button
+                    key={i.name}
+                    type="button"
+                    onClick={() => setIcon(i.name)}
+                    className={`w-10 h-10 rounded-lg flex items-center justify-center transition-all duration-150 ${icon === i.name ? 'bg-blue-500 text-white' : 'text-gray-300 hover:bg-gray-600'}`}
+                  >
+                    <IconComponent size={20} />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex gap-4">
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-full py-3 rounded-lg bg-gray-600 hover:bg-gray-500 font-semibold transition-colors"
+            >
+              Annuler
+            </button>
+            <button
+              type="submit"
+              className="w-full py-3 rounded-lg bg-blue-600 hover:bg-blue-500 font-semibold transition-colors"
+            >
+              Enregistrer
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+// --- Composant: HabitDetailModal (Détail et Calendrier) ---
+const HabitDetailModal = ({ isOpen, onClose, habit, onToggleCompletion, onArchive, onEdit, onDelete }) => {
+  if (!isOpen || !habit) return null;
+
+  const IconComponent = PREDEFINED_ICONS.find(i => i.name === habit.icon)?.icon || Smile;
+  
+  const totalCompletions = Object.keys(habit.completions).length;
+
+  return (
+    <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-40">
+      <div className="bg-gray-800 w-full max-w-md rounded-2xl shadow-lg p-6 text-white overflow-y-auto max-h-[90vh]">
+        <div className="flex justify-between items-center mb-6">
+          <div className="flex items-center gap-4">
+            <div 
+              className="w-12 h-12 rounded-full flex items-center justify-center text-white flex-shrink-0"
+              style={{ backgroundColor: habit.color }}
+            >
+              <IconComponent size={24} />
+            </div>
+            <div>
+              <h2 className="text-2xl font-bold">{habit.name}</h2>
+              <p className="text-sm text-gray-400">{habit.description || "Gérer les completions"}</p>
+            </div>
+          </div>
+          <button onClick={onClose} className="p-1 rounded-full text-gray-400 hover:bg-gray-700">
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="mb-6 p-4 bg-gray-900 rounded-lg">
+          <h3 className="text-sm font-medium text-gray-400">Total de completions</h3>
+          <p className="text-3xl font-bold" style={{ color: habit.color }}>{totalCompletions}</p>
+        </div>
+
+        <CalendarView habit={habit} onToggleCompletion={onToggleCompletion} />
+        
+        <div className="mt-8 border-t border-gray-700 pt-6 flex flex-col gap-3">
+          <button
+            onClick={() => onEdit(habit)}
+            className="flex items-center justify-center gap-2 w-full py-3 rounded-lg bg-gray-700 hover:bg-gray-600 font-semibold transition-colors"
+          >
+            <Edit2 size={18} /> Modifier
+          </button>
+          <button
+            onClick={() => onArchive(habit.id)}
+            className="flex items-center justify-center gap-2 w-full py-3 rounded-lg bg-gray-700 hover:bg-gray-600 font-semibold transition-colors text-yellow-400"
+          >
+            <Archive size={18} /> Archiver
+          </button>
+          <button
+            onClick={() => onDelete(habit.id)}
+            className="flex items-center justify-center gap-2 w-full py-3 rounded-lg bg-red-800 hover:bg-red-700 font-semibold transition-colors text-red-100"
+          >
+            <Trash2 size={18} /> Supprimer
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+
+// --- Composant: App (Principal) ---
+export default function App() {
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [userId, setUserId] = useState(null);
+  const [habits, setHabits] = useState([]);
+  const [archivedHabits, setArchivedHabits] =useState([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [currentView, setCurrentView] = useState('dashboard'); // 'dashboard' | 'archive'
+  
+  const [isHabitModalOpen, setIsHabitModalOpen] = useState(false);
+  const [habitToEdit, setHabitToEdit] = useState(null);
+  
+  const [selectedHabit, setSelectedHabit] = useState(null); // Pour le détail
+  const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
+
+  // --- Authentification ---
+  useEffect(() => {
+    if (!auth) return;
+    
+    const tryAuth = async () => {
+      try {
+        const token = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        if (token) {
+          await signInWithCustomToken(auth, token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Erreur d'authentification:", error);
+      }
+    };
+
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (user) {
+        setUserId(user.uid);
+      } else {
+        setUserId(null); // Gérer la déconnexion si nécessaire
+      }
+      setIsAuthReady(true);
+      tryAuth();
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // --- Chemin Firestore ---
+  const habitsColPath = useMemo(() => {
+    if (!userId) return null;
+    return `artifacts/${appId}/users/${userId}/habits`;
+  }, [userId]);
+
+  // --- Chargement des données (onSnapshot) ---
+  useEffect(() => {
+    if (!isAuthReady || !userId || !habitsColPath || !db) {
+      return;
+    }
+
+    setIsLoading(true);
+
+    const q = query(collection(db, habitsColPath));
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const active = [];
+      const archived = [];
+      snapshot.forEach(doc => {
+        const data = doc.data();
+        const habit = {
+          id: doc.id,
+          ...data,
+          // S'assurer que completions est un objet
+          completions: data.completions || {} 
+        };
+        if (data.archived) {
+          archived.push(habit);
+        } else {
+          active.push(habit);
+        }
+      });
+      
+      // Trier par date de création
+      const sortFn = (a, b) => (a.createdAt?.toMillis() || 0) - (b.createdAt?.toMillis() || 0);
+      setHabits(active.sort(sortFn));
+      setArchivedHabits(archived.sort(sortFn));
+      
+      setIsLoading(false);
+    }, (error) => {
+      console.error("Erreur lors du chargement des habitudes:", error);
+      setIsLoading(false);
+    });
+
+    return () => unsubscribe();
+  }, [isAuthReady, userId, habitsColPath]);
+
+  // --- Fonctions CRUD ---
+  const handleSaveHabit = async (habitData) => {
+    if (!habitsColPath || !db) return;
+
+    try {
+      if (habitToEdit) {
+        // --- Mise à jour ---
+        const habitRef = doc(db, habitsColPath, habitToEdit.id);
+        await updateDoc(habitRef, { ...habitData });
+        setHabitToEdit(null);
+      } else {
+        // --- Création ---
+        await addDoc(collection(db, habitsColPath), {
+          ...habitData,
+          archived: false,
+          createdAt: Timestamp.now(),
+          completions: {}
+        });
+      }
+    } catch (error) {
+      console.error("Erreur lors de la sauvegarde de l'habitude:", error);
+    }
+  };
+  
+  const handleToggleCompletion = useCallback(async (habitId, date) => {
+    if (!habitsColPath || !db) return;
+    
+    const dateString = getISODateString(date);
+    const habitRef = doc(db, habitsColPath, habitId);
+    
+    // Trouver l'habitude locale pour vérifier l'état actuel
+    const allHabits = [...habits, ...archivedHabits];
+    const habit = allHabits.find(h => h.id === habitId);
+    
+    if (!habit) return;
+
+    const key = `completions.${dateString}`;
+    
+    try {
+      if (habit.completions[dateString]) {
+        // La date est complétée, on la supprime
+        await updateDoc(habitRef, { [key]: deleteField() });
+      } else {
+        // La date n'est pas complétée, on l'ajoute
+        await updateDoc(habitRef, { [key]: true });
+      }
+    } catch (error) {
+      console.error("Erreur lors de la mise à jour de la completion:", error);
+    }
+  }, [habitsColPath, habits, archivedHabits]);
+
+  const handleArchive = async (habitId) => {
+    if (!habitsColPath || !db) return;
+    try {
+      const habitRef = doc(db, habitsColPath, habitId);
+      await updateDoc(habitRef, { archived: true });
+      setIsDetailModalOpen(false); // Fermer le détail si on archive
+    } catch (error) {
+      console.error("Erreur d'archivage:", error);
+    }
+  };
+  
+  const handleRestore = async (habitId) => {
+    if (!habitsColPath || !db) return;
+    try {
+      const habitRef = doc(db, habitsColPath, habitId);
+      await updateDoc(habitRef, { archived: false });
+    } catch (error) {
+      console.error("Erreur de restauration:", error);
+    }
+  };
+
+  const handleDelete = async (habitId) => {
+    // Demande de confirmation (remplace l'alerte)
+    if (window.confirm("Êtes-vous sûr de vouloir supprimer cette habitude ? Cette action est irréversible.")) {
+      if (!habitsColPath || !db) return;
+      try {
+        const habitRef = doc(db, habitsColPath, habitId);
+        await deleteDoc(habitRef);
+        setIsDetailModalOpen(false); // Fermer le détail si on supprime
+      } catch (error) {
+        console.error("Erreur de suppression:", error);
+      }
+    }
+  };
+
+  // --- Gestion des Modales ---
+  const openAddModal = () => {
+    setHabitToEdit(null);
+    setIsHabitModalOpen(true);
+  };
+
+  const openEditModal = (habit) => {
+    setHabitToEdit(habit);
+    setIsHabitModalOpen(true);
+    setIsDetailModalOpen(false); // Fermer le détail pour ouvrir l'édition
+  };
+  
+  const openDetailModal = (habit) => {
+    setSelectedHabit(habit);
+    setIsDetailModalOpen(true);
+  };
+  
+  const closeDetailModal = () => {
+    setIsDetailModalOpen(false);
+    setSelectedHabit(null);
+  };
+
+  // --- Rendu ---
+  const renderIcon = (iconName, props = {}) => {
+    const IconComponent = PREDEFINED_ICONS.find(i => i.name === iconName)?.icon || Smile;
+    return <IconComponent {...props} />;
+  };
+
+  return (
+    <div className="bg-gray-950 text-white min-h-screen font-sans pb-24">
+      {/* --- En-tête --- */}
+      <header className="sticky top-0 bg-gray-950/80 backdrop-blur-md z-10 p-4 border-b border-gray-800">
+        <div className="max-w-4xl mx-auto flex justify-between items-center">
+          <h1 className="text-2xl font-bold text-white">
+            Habit<span className="text-blue-500">Kit</span>
+          </h1>
+          <button
+            onClick={openAddModal}
+            className="bg-blue-600 hover:bg-blue-500 text-white p-2 rounded-full shadow-lg transition-transform transform active:scale-90"
+          >
+            <Plus size={24} />
+          </button>
+        </div>
+      </header>
+      
+      {/* --- Contenu Principal --- */}
+      <main className="max-w-4xl mx-auto p-4">
+        {!isAuthReady || isLoading ? (
+          <div className="text-center text-gray-400 mt-20">Chargement...</div>
+        ) : currentView === 'dashboard' ? (
+          // --- Vue: Tableau de bord ---
+          <div>
+            {habits.length === 0 && (
+              <div className="text-center text-gray-400 mt-20 p-6 bg-gray-900 rounded-lg">
+                <p className="text-lg mb-4">Votre tableau de bord est vide.</p>
+                <button
+                  onClick={openAddModal}
+                  className="bg-blue-600 hover:bg-blue-500 text-white font-semibold py-2 px-4 rounded-lg"
+                >
+                  Créer votre première habitude
+                </button>
+              </div>
+            )}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {habits.map(habit => {
+                const todayString = getISODateString(new Date());
+                const isDoneToday = !!habit.completions[todayString];
+
+                return (
+                <div 
+                  key={habit.id}
+                  className="bg-gray-800 rounded-xl shadow-lg p-5 flex flex-col justify-between transition-all duration-200 hover:shadow-blue-500/20 hover:ring-1 hover:ring-gray-700"
+                >
+                  <div
+                    className="cursor-pointer"
+                    onClick={() => openDetailModal(habit)}
+                  >
+                    <div className="flex justify-between items-start">
+                      <div>
+                        <h3 className="text-lg font-semibold">{habit.name}</h3>
+                        <p className="text-sm text-gray-400">{Object.keys(habit.completions).length} completions</p>
+                      </div>
+                      <ArrowUpRight size={18} className="text-gray-500" />
+                    </div>
+                    <HabitTileGrid habit={habit} />
+                  </div>
+
+                  {/* --- Bouton d'action rapide --- */}
+                  <div className="mt-5">
+                    <button
+                      onClick={() => handleToggleCompletion(habit.id, new Date())}
+                      className={`w-full py-2.5 rounded-lg font-semibold transition-all duration-150 ease-in-out
+                        ${isDoneToday
+                          ? 'text-white' // Texte toujours blanc pour le contraste
+                          : 'bg-gray-700 hover:bg-gray-600 text-gray-200'
+                        }
+                      `}
+                      style={isDoneToday ? { backgroundColor: habit.color, opacity: 0.9, boxShadow: `0 0 10px ${habit.color}60` } : {}}
+                    >
+                      {isDoneToday ? 'Fait !' : "Marquer comme fait"}
+                    </button>
+                  </div>
+                </div>
+              );
+              })}
+            </div>
+          </div>
+        ) : (
+          // --- Vue: Archives ---
+          <div>
+            <h2 className="text-xl font-semibold mb-4 text-gray-300">Habitudes archivées</h2>
+            {archivedHabits.length === 0 ? (
+              <p className="text-gray-500">Aucune habitude archivée.</p>
+            ) : (
+              <div className="space-y-3">
+                {archivedHabits.map(habit => (
+                  <div
+                    key={habit.id}
+                    className="bg-gray-800 rounded-lg p-4 flex justify-between items-center"
+                  >
+                    <div className="flex items-center gap-3">
+                      {renderIcon(habit.icon, { size: 20, color: habit.color })}
+                      <span className="text-gray-400 line-through">{habit.name}</span>
+                    </div>
+                    <button
+                      onClick={() => handleRestore(habit.id)}
+                      className="flex items-center gap-2 text-sm bg-gray-700 hover:bg-gray-600 text-white py-2 px-3 rounded-lg"
+                    >
+                      <ArchiveRestore size={16} /> Restaurer
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* --- Navigation Basse --- */}
+      <nav className="fixed bottom-0 left-0 right-0 bg-gray-800 border-t border-gray-700 z-10">
+        <div className="max-w-4xl mx-auto flex justify-around">
+          <button
+            onClick={() => setCurrentView('dashboard')}
+            className={`flex-1 flex flex-col items-center p-3 transition-colors ${currentView === 'dashboard' ? 'text-blue-500 bg-gray-900' : 'text-gray-400 hover:text-white'}`}
+          >
+            <CheckSquare size={24} />
+            <span className="text-xs mt-1">Tableau de bord</span>
+          </button>
+          <button
+            onClick={() => setCurrentView('archive')}
+            className={`flex-1 flex flex-col items-center p-3 transition-colors ${currentView === 'archive' ? 'text-blue-500 bg-gray-900' : 'text-gray-400 hover:text-white'}`}
+          >
+            <Archive size={24} />
+            <span className="text-xs mt-1">Archives</span>
+          </button>
+        </div>
+      </nav>
+
+      {/* --- Modales --- */}
+      <HabitModal
+        isOpen={isHabitModalOpen}
+        onClose={() => setIsHabitModalOpen(false)}
+        onSave={handleSaveHabit}
+        habitToEdit={habitToEdit}
+      />
+      
+      <HabitDetailModal
+        isOpen={isDetailModalOpen}
+        onClose={closeDetailModal}
+        habit={selectedHabit}
+        onToggleCompletion={handleToggleCompletion}
+        onArchive={handleArchive}
+        onEdit={openEditModal}
+        onDelete={handleDelete}
+      />
+    </div>
+  );
+}
